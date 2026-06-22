@@ -87,6 +87,12 @@ export const STRINGS = {
   'panel.route_gpx_import': { zh: '匯入 GPX', en: 'Import GPX' },
   'panel.route_gpx_export_tooltip': { zh: '匯出為 GPX', en: 'Export as GPX' },
   'panel.route_delete_confirm': { zh: '刪除路線「{name}」?', en: 'Delete route "{name}"?' },
+  'panel.route_paste_coords': { zh: '貼上座標', en: 'Paste Coords' },
+  'panel.route_paste_title': { zh: '貼上座標清單', en: 'Paste Coordinate List' },
+  'panel.route_paste_hint': { zh: '每行一點，格式：緯度,經度（逗號前後空白自動忽略）', en: 'One point per line: lat,lng (spaces around comma are ignored)' },
+  'panel.route_paste_load': { zh: '載入 {n} 個點', en: 'Load {n} points' },
+  'toast.route_coords_loaded': { zh: '已載入 {n} 個路徑點，已切到多點導航', en: 'Loaded {n} waypoints, switched to MultiStop' },
+  'toast.route_coords_invalid': { zh: '未找到有效座標，格式：緯度,經度（每行一點）', en: 'No valid coordinates found. Format: lat,lng (one per line)' },
   'panel.random_walk_radius': { zh: '隨機漫步半徑 (m)', en: 'Random walk radius (m)' },
 
   // ── Device status ────────────────────────────

@@ -279,8 +279,23 @@ const App: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false
-    const route = sim.waypoints
-    const shouldPreview = sim.mode === SimMode.MultiStop && route.length > 1
+
+    const multiStopRoute = sim.waypoints
+    const navigateStart = sim.currentPosition
+    const navigateTarget = selectedTarget && selectedTarget.source !== 'bookmark' ? selectedTarget : null
+    const navigateRoute = (
+      sim.mode === SimMode.Navigate &&
+      navigateStart &&
+      navigateTarget
+    ) ? [
+      { lat: navigateStart.lat, lng: navigateStart.lng },
+      { lat: navigateTarget.lat, lng: navigateTarget.lng },
+    ] : []
+
+    const route = sim.mode === SimMode.MultiStop ? multiStopRoute : navigateRoute
+    const shouldPreview =
+      (sim.mode === SimMode.MultiStop && route.length > 1) ||
+      (sim.mode === SimMode.Navigate && route.length > 1)
 
     if (!shouldPreview) {
       setWaypointPreviewPath([])
@@ -289,7 +304,7 @@ const App: React.FC = () => {
 
     const buildStraightPreview = () => {
       const preview = route.map((wp) => ({ lat: wp.lat, lng: wp.lng }))
-      if (loopRouteMode && route.length > 1) {
+      if (sim.mode === SimMode.MultiStop && loopRouteMode && route.length > 1) {
         preview.push({ lat: route[0].lat, lng: route[0].lng })
       }
       return preview
@@ -309,7 +324,7 @@ const App: React.FC = () => {
         const b = route[i + 1]
         legs.push([a.lat, a.lng, b.lat, b.lng])
       }
-      if (loopRouteMode && route.length > 1) {
+      if (sim.mode === SimMode.MultiStop && loopRouteMode && route.length > 1) {
         const last = route[route.length - 1]
         const first = route[0]
         legs.push([last.lat, last.lng, first.lat, first.lng])
@@ -349,7 +364,7 @@ const App: React.FC = () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [sim.mode, sim.moveMode, sim.waypoints, directRouteMode, loopRouteMode])
+  }, [sim.mode, sim.moveMode, sim.waypoints, sim.currentPosition, selectedTarget, directRouteMode, loopRouteMode])
 
   const handleStartWaypointRoute = useCallback(() => {
     const route = sim.waypoints
@@ -423,6 +438,13 @@ const App: React.FC = () => {
       showToast(t('toast.route_save_failed', { msg: err.message || '' }))
     }
   }, [nickname.name, showToast, sim, t])
+
+  const handleRouteCoordsPaste = useCallback((coords: { lat: number; lng: number }[]) => {
+    sim.setWaypoints(coords)
+    sim.setMode(SimMode.MultiStop)
+    setPanToTarget({ lat: coords[0].lat, lng: coords[0].lng, signal: Date.now() })
+    showToast(t('toast.route_coords_loaded', { n: coords.length }))
+  }, [sim, showToast, t])
 
   const handleGpxImport = useCallback(async (file: File) => {
     try {
@@ -666,6 +688,7 @@ const App: React.FC = () => {
             updated_at: r.updated_at || '',
           }))}
           onRouteGpxImport={handleGpxImport}
+          onRouteCoordsPaste={handleRouteCoordsPaste}
           onRouteGpxExport={handleGpxExport}
           onRouteRename={handleRouteRename}
           onRouteDelete={handleRouteDelete}

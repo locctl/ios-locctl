@@ -67,8 +67,8 @@ class SpeedProfile(TypedDict):
 SPEED_PROFILES: dict[str, SpeedProfile] = {
     "walking": {"speed_mps": 1.4, "jitter": 0.3, "update_interval": 1.0},
     "running": {"speed_mps": 2.8, "jitter": 0.5, "update_interval": 1.0},
-    "bicycling": {"speed_mps": 4.2, "jitter": 0.6, "update_interval": 0.8},
-    "driving": {"speed_mps": 11.1, "jitter": 1.0, "update_interval": 0.5},
+    "bicycling": {"speed_mps": 4.2, "jitter": 0.6, "update_interval": 1.0},
+    "driving": {"speed_mps": 11.1, "jitter": 1.0, "update_interval": 1.0},
 }
 
 
@@ -76,7 +76,7 @@ def make_speed_profile(speed_kmh: float) -> SpeedProfile:
     """Build a speed profile dict from a km/h value."""
     speed_mps = speed_kmh / 3.6
     jitter = min(speed_mps * 0.2, 1.5)
-    update_interval = 0.5 if speed_mps > 5 else 1.0
+    update_interval = 1.0
     return {"speed_mps": speed_mps, "jitter": jitter, "update_interval": update_interval}
 
 

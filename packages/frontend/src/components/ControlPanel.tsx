@@ -105,6 +105,7 @@ interface ControlPanelProps {
   onRouteDelete?: (id: string) => void;
   onRouteGpxImport?: (file: File) => Promise<void>;
   onRouteGpxExport?: (id: string) => void;
+  onRouteCoordsPaste?: (coords: { lat: number; lng: number }[]) => void;
   routeSyncStatus?: import('../services/api').SyncStatus | null;
   routeSyncing?: boolean;
   onRouteSync?: () => Promise<void>;
@@ -223,6 +224,7 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
   onRouteDelete,
   onRouteGpxImport,
   onRouteGpxExport,
+  onRouteCoordsPaste,
   routeSyncStatus,
   routeSyncing,
   onRouteSync,
@@ -252,6 +254,8 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
   const [editingRouteName, setEditingRouteName] = useState('');
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryTab, setLibraryTab] = useState<'bookmarks' | 'routes'>('bookmarks');
+  const [showPasteModal, setShowPasteModal] = useState(false);
+  const [pasteText, setPasteText] = useState('');
   const [syncConfigSignal, setSyncConfigSignal] = useState(0);
   const [libraryPos, setLibraryPos] = useState<{ x: number; y: number }>(() => ({
     x: Math.max(20, window.innerWidth - 440),
@@ -737,7 +741,7 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
                       }}
                     >{t('generic.save')}</button>
                   </div>
-                  {(onRouteGpxImport) && (
+                  {(onRouteGpxImport || onRouteCoordsPaste) && (
                     <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {onRouteGpxImport && (
                         <label
@@ -765,8 +769,91 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
                           />
                         </label>
                       )}
+                      {onRouteCoordsPaste && (
+                        <button
+                          className="action-btn"
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 4,
+                            padding: '4px 10px', fontSize: 11, cursor: 'pointer',
+                          }}
+                          onClick={() => { setPasteText(''); setShowPasteModal(true); }}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M16 4h2a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h2" />
+                            <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+                          </svg>
+                          {t('panel.route_paste_coords')}
+                        </button>
+                      )}
                     </div>
                   )}
+                  {showPasteModal && onRouteCoordsPaste && (() => {
+                    const parsedCoords = pasteText
+                      .split('\n')
+                      .map((line) => {
+                        const parts = line.trim().split(',');
+                        if (parts.length < 2) return null;
+                        const lat = parseFloat(parts[0].trim());
+                        const lng = parseFloat(parts[1].trim());
+                        if (isNaN(lat) || isNaN(lng)) return null;
+                        if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+                        return { lat, lng };
+                      })
+                      .filter((c): c is { lat: number; lng: number } => c !== null);
+                    return (
+                      <div
+                        style={{
+                          position: 'fixed', inset: 0, zIndex: 9999,
+                          background: 'rgba(0,0,0,0.55)',
+                          display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        }}
+                        onClick={(e) => { if (e.target === e.currentTarget) setShowPasteModal(false); }}
+                      >
+                        <div style={{
+                          background: '#1e1e22', border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: 10, padding: 20, width: 360, maxWidth: '90vw',
+                          display: 'flex', flexDirection: 'column', gap: 12,
+                        }}>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>{t('panel.route_paste_title')}</div>
+                          <div style={{ fontSize: 11, opacity: 0.55 }}>{t('panel.route_paste_hint')}</div>
+                          <textarea
+                            autoFocus
+                            value={pasteText}
+                            onChange={(e) => setPasteText(e.target.value)}
+                            placeholder={'25.033,121.565\n25.040,121.570\n25.050,121.580'}
+                            style={{
+                              width: '100%', height: 160, resize: 'vertical',
+                              background: '#2a2a2e', border: '1px solid rgba(255,255,255,0.12)',
+                              borderRadius: 6, color: '#fff', fontSize: 12,
+                              padding: '8px 10px', fontFamily: 'monospace', boxSizing: 'border-box',
+                            }}
+                          />
+                          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', alignItems: 'center' }}>
+                            <span style={{ fontSize: 11, opacity: 0.5, marginRight: 'auto' }}>
+                              {parsedCoords.length > 0 ? `${parsedCoords.length} 個有效點` : ''}
+                            </span>
+                            <button
+                              className="action-btn"
+                              onClick={() => setShowPasteModal(false)}
+                              style={{ fontSize: 11 }}
+                            >{t('generic.cancel')}</button>
+                            <button
+                              className="action-btn primary"
+                              disabled={parsedCoords.length === 0}
+                              onClick={() => {
+                                if (parsedCoords.length > 0) {
+                                  onRouteCoordsPaste(parsedCoords);
+                                  setShowPasteModal(false);
+                                  setPasteText('');
+                                }
+                              }}
+                              style={{ fontSize: 11 }}
+                            >{t('panel.route_paste_load', { n: parsedCoords.length })}</button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   <div style={{ overflowY: 'auto', flex: 1, minHeight: 0, paddingRight: 2 }}>
                     {savedRoutes.length === 0 && (
                       <div style={{ fontSize: 12, opacity: 0.5, padding: '8px 0' }}>{t('panel.route_empty')}</div>
