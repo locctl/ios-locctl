@@ -90,6 +90,7 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [showCategoryMgr, setShowCategoryMgr] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   // Filter by source: all | cloud | local. Persists across reloads so a
   // user who likes the "我的" view doesn't have to re-pick every session.
   const [sourceFilter, setSourceFilter] = useState<'all' | 'cloud' | 'local'>(() => {
@@ -106,9 +107,21 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
   };
 
   // Apply source filter once before grouping so empty categories collapse out.
-  const filtered = sourceFilter === 'all'
+  const sourceFiltered = sourceFilter === 'all'
     ? bookmarks
     : bookmarks.filter((bm) => (bm.source || 'cloud') === sourceFilter);
+
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? sourceFiltered.filter((bm) =>
+        bm.name.toLowerCase().includes(q) ||
+        (bm.note ?? '').toLowerCase().includes(q) ||
+        (bm.country ?? '').toLowerCase().includes(q) ||
+        bm.category.toLowerCase().includes(q)
+      )
+    : sourceFiltered;
+
+  const isSearching = q.length > 0;
 
   const cloudCount = bookmarks.filter((bm) => (bm.source || 'cloud') === 'cloud').length;
   const localCount = bookmarks.filter((bm) => bm.source === 'local').length;
@@ -235,6 +248,38 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
         </button>
       </div>
 
+      {/* Search input */}
+      <div style={{ position: 'relative', marginBottom: 8 }}>
+        <svg
+          width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+          style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', opacity: 0.4, pointerEvents: 'none' }}
+        >
+          <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+        <input
+          type="text"
+          className="search-input"
+          placeholder={t('bm.search')}
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          style={{ width: '100%', paddingLeft: 26, boxSizing: 'border-box' }}
+        />
+        {searchQuery && (
+          <button
+            onClick={() => setSearchQuery('')}
+            style={{
+              position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)',
+              background: 'none', border: 'none', color: 'rgba(255,255,255,0.4)',
+              cursor: 'pointer', padding: 2, lineHeight: 1,
+            }}
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        )}
+      </div>
+
       {/* Category manager */}
       {showCategoryMgr && (
         <div
@@ -323,10 +368,23 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
 
       <div style={{ overflowY: 'auto', flex: 1, minHeight: 0, paddingRight: 2 }}>
         {/* Bookmark groups */}
-        {Object.entries(bookmarksByCategory).map(([cat, bms]) => (
+        {isSearching && filtered.length === 0 && (
+          <div style={{ fontSize: 12, opacity: 0.5, padding: '8px 0', textAlign: 'center' }}>
+            {t('bm.search_empty')}
+          </div>
+        )}
+        {Object.entries(bookmarksByCategory)
+          .filter(([, bms]) => !isSearching || bms.length > 0)
+          .map(([cat, bms]) => {
+          const isCollapsed = isSearching ? false : !!collapsed[cat];
+          return (
           <div key={cat} className="bookmark-group" style={{ marginBottom: 4 }}>
           <div
             style={{
+              position: 'sticky',
+              top: 0,
+              zIndex: 1,
+              background: '#1c1c22',
               display: 'flex',
               alignItems: 'center',
               gap: 6,
@@ -334,7 +392,7 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
               cursor: 'pointer',
               fontSize: 12,
               fontWeight: 600,
-              opacity: 0.8,
+              opacity: 0.9,
             }}
             onClick={() => toggleCategory(cat)}
           >
@@ -346,7 +404,7 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
               stroke="currentColor"
               strokeWidth="2"
               style={{
-                transform: collapsed[cat] ? 'rotate(0deg)' : 'rotate(90deg)',
+                transform: isCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
                 transition: 'transform 0.2s',
               }}
             >
@@ -367,7 +425,7 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
             </span>
           </div>
 
-          {!collapsed[cat] && (
+          {!isCollapsed && (
             <div style={{ paddingLeft: 20 }}>
               {bms.length === 0 && (
                 <div style={{ fontSize: 11, opacity: 0.4, padding: '4px 0' }}>{t('bm.blank')}</div>
@@ -492,8 +550,9 @@ const BookmarkList: React.FC<BookmarkListProps> = ({
             </div>
           )}
           </div>
-        ))}
-        {bookmarks.length === 0 && (
+        );
+        })}
+        {!isSearching && bookmarks.length === 0 && (
           <div style={{ fontSize: 12, opacity: 0.5, padding: '8px 0', textAlign: 'center' }}>
             {t('bm.empty')}
           </div>

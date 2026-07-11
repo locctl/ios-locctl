@@ -251,6 +251,8 @@ export const STRINGS = {
   'bm.copy': { zh: '複製名稱與座標', en: 'Copy name & coords' },
   'bm.name_placeholder': { zh: '收藏名稱', en: 'Bookmark name' },
   'bm.no_position': { zh: '目前無可用位置', en: 'No position available' },
+  'bm.search': { zh: '搜尋收藏…', en: 'Search bookmarks…' },
+  'bm.search_empty': { zh: '沒有符合的收藏', en: 'No matching bookmarks' },
   'bm.add_category': { zh: '新增分類', en: 'Add Category' },
   'bm.new_category': { zh: '新增', en: 'New' },
   'bm.blank': { zh: '空白', en: 'Empty' },

@@ -282,7 +282,7 @@ const App: React.FC = () => {
 
     const multiStopRoute = sim.waypoints
     const navigateStart = sim.currentPosition
-    const navigateTarget = selectedTarget && selectedTarget.source !== 'bookmark' ? selectedTarget : null
+    const navigateTarget = selectedTarget && selectedTarget.source !== 'bookmark' && selectedTarget.source !== 'coord' ? selectedTarget : null
     const navigateRoute = (
       sim.mode === SimMode.Navigate &&
       navigateStart &&
