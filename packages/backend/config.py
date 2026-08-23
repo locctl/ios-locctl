@@ -1,4 +1,5 @@
 import os
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -74,6 +75,9 @@ SPEED_PROFILES: dict[str, SpeedProfile] = {
 
 def make_speed_profile(speed_kmh: float) -> SpeedProfile:
     """Build a speed profile dict from a km/h value."""
+    speed_kmh = float(speed_kmh)
+    if not math.isfinite(speed_kmh) or not 0.1 <= speed_kmh <= 300.0:
+        raise ValueError("speed_kmh must be between 0.1 and 300 km/h")
     speed_mps = speed_kmh / 3.6
     jitter = min(speed_mps * 0.2, 1.5)
     update_interval = 1.0
@@ -91,10 +95,12 @@ def resolve_speed_profile(
     import random
     if speed_min_kmh is not None and speed_max_kmh is not None:
         lo, hi = sorted((float(speed_min_kmh), float(speed_max_kmh)))
-        if lo <= 0:
-            lo = 0.1
         return make_speed_profile(random.uniform(lo, hi))
-    if speed_kmh:
+    if speed_min_kmh is not None:
+        return make_speed_profile(speed_min_kmh)
+    if speed_max_kmh is not None:
+        return make_speed_profile(speed_max_kmh)
+    if speed_kmh is not None:
         return make_speed_profile(speed_kmh)
     return SPEED_PROFILES[profile_name]
 
@@ -122,5 +128,5 @@ RECONNECT_MAX_RETRIES = 30
 DEFAULT_LOCATION = {"lat": 25.0375, "lng": 121.5637}
 
 # Server
-API_HOST = "0.0.0.0"
+API_HOST = "127.0.0.1"
 API_PORT = 8777

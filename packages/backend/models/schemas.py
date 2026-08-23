@@ -56,55 +56,55 @@ class NavigateRequest(BaseModel):
     lng: float = Field(ge=-180.0, le=180.0)
     mode: MovementMode = MovementMode.WALKING
     direct_route: bool = False
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
 
 
 class LoopRequest(BaseModel):
-    waypoints: list[Coordinate]
+    waypoints: list[Coordinate] = Field(min_length=1, max_length=1_000)
     mode: MovementMode = MovementMode.WALKING
     direct_route: bool = False
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
     pause_enabled: bool = True
-    pause_min: float = 5.0
-    pause_max: float = 20.0
+    pause_min: float = Field(default=5.0, ge=0.0, le=86_400.0)
+    pause_max: float = Field(default=20.0, ge=0.0, le=86_400.0)
 
 
 class MultiStopRequest(BaseModel):
-    waypoints: list[Coordinate]
+    waypoints: list[Coordinate] = Field(min_length=1, max_length=1_000)
     mode: MovementMode = MovementMode.WALKING
-    stop_duration: int = 0
+    stop_duration: int = Field(default=0, ge=0, le=86_400)
     loop: bool = False
     direct_route: bool = False
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
     pause_enabled: bool = True
-    pause_min: float = 5.0
-    pause_max: float = 20.0
+    pause_min: float = Field(default=5.0, ge=0.0, le=86_400.0)
+    pause_max: float = Field(default=20.0, ge=0.0, le=86_400.0)
 
 
 class RandomWalkRequest(BaseModel):
     center: Coordinate
-    radius_m: float = 500.0
+    radius_m: float = Field(default=500.0, gt=0.0, le=100_000.0)
     mode: MovementMode = MovementMode.WALKING
     direct_route: bool = False
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
     pause_enabled: bool = True
-    pause_min: float = 5.0
-    pause_max: float = 20.0
+    pause_min: float = Field(default=5.0, ge=0.0, le=86_400.0)
+    pause_max: float = Field(default=20.0, ge=0.0, le=86_400.0)
 
 
 class JoystickStartRequest(BaseModel):
     mode: MovementMode = MovementMode.WALKING
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
 
 
 class JoystickInput(BaseModel):

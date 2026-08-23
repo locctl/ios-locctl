@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from core.device_manager import _resolve_sidecar_command
+from services.location_service import close_async_resource
 from models.schemas import DeviceInfo
 
 router = APIRouter(prefix="/api/device", tags=["device"])
@@ -91,8 +92,11 @@ async def wifi_repair():
             },
         )
 
-    ios_version = lockdown.all_values.get("ProductVersion", "0.0")
-    name = lockdown.all_values.get("DeviceName", "Device")
+    try:
+        ios_version = lockdown.all_values.get("ProductVersion", "0.0")
+        name = lockdown.all_values.get("DeviceName", "Device")
+    finally:
+        await close_async_resource(lockdown)
 
     # Step 2: iOS 17+ - open tunnel briefly to trigger RemotePairing record generation
     remote_record_regenerated = False
@@ -167,6 +171,7 @@ async def connect_device(udid: str, req: ConnectRequest | None = None):
     from core.device_manager import UnsupportedIosVersionError
     dm = _dm()
     wifi_ip = req.wifi_ip if req else None
+    was_connected = udid in dm._connections
     try:
         await dm.connect(udid, wifi_ip=wifi_ip)
         await app_state.create_engine_for_device(udid)
@@ -184,14 +189,24 @@ async def connect_device(udid: str, req: ConnectRequest | None = None):
             },
         )
     except Exception as e:
+        if not was_connected:
+            try:
+                await app_state.stop_engine(forget_position=True)
+                await dm.disconnect(udid)
+            except Exception:
+                logger.exception("Failed to clean up failed connection for %s", udid)
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete("/{udid}/connect")
 async def disconnect_device(udid: str):
     """Disconnect device and stop simulation."""
+    from main import app_state
     dm = _dm()
-    await dm.disconnect(udid)
+    try:
+        await app_state.stop_engine(forget_position=True)
+    finally:
+        await dm.disconnect(udid)
     return {"status": "disconnected", "udid": udid}
 
 
@@ -275,6 +290,8 @@ async def trigger_dev_mode_toggle():
                     "message": f"無法準備 Developer Mode 選項: {exc}",
                     "udid": udid},
         )
+    finally:
+        await close_async_resource(lockdown)
 
     return {
         "status": "revealed",
@@ -296,6 +313,7 @@ async def enable_dev_mode():
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.usbmux import list_devices as mux_list_devices
 
+    DeviceHasPasscodeSetError = None
     try:
         raw_devices = await mux_list_devices()
     except Exception as e:
@@ -369,6 +387,8 @@ async def enable_dev_mode():
                     "message": f"無法自動開啟開發者模式: {e}",
                     "udid": udid},
         )
+    finally:
+        await close_async_resource(lockdown)
 
 
 @router.post("/mount-ddi")
@@ -418,6 +438,7 @@ async def mount_ddi():
             AlreadyMountedError,
         )
     except ImportError as e:
+        await close_async_resource(lockdown)
         raise HTTPException(
             status_code=500,
             detail={"code": "module_unavailable",
@@ -430,6 +451,7 @@ async def mount_ddi():
         try:
             await mounter.connect()
             if await mounter.is_image_mounted("Personalized"):
+                await close_async_resource(lockdown)
                 return {"status": "already_mounted", "udid": udid}
         finally:
             try:
@@ -459,3 +481,5 @@ async def mount_ddi():
                     "message": f"DDI 掛載失敗: {e}",
                     "udid": udid},
         )
+    finally:
+        await close_async_resource(lockdown)

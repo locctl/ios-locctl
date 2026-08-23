@@ -9,6 +9,7 @@ from models.schemas import Coordinate
 
 # Earth radius in meters (WGS-84 mean)
 _R = 6_371_000.0
+MAX_INTERPOLATED_POINTS = 100_000
 
 
 class RouteInterpolator:
@@ -76,7 +77,28 @@ class RouteInterpolator:
         if not coords:
             return []
 
+        if not math.isfinite(speed_mps) or speed_mps <= 0:
+            raise ValueError("speed_mps must be finite and greater than zero")
+        if not math.isfinite(interval_sec) or interval_sec <= 0:
+            raise ValueError("interval_sec must be finite and greater than zero")
+
         step_dist = speed_mps * interval_sec  # meters per tick
+        total_distance = sum(
+            RouteInterpolator.haversine(
+                a.lat, a.lng, b.lat, b.lng
+            )
+            for a, b in zip(coords, coords[1:])
+        )
+        # A segment boundary can add one point beyond the distance estimate;
+        # include the number of source segments so many-waypoint routes cannot
+        # bypass the cap through rounding.
+        estimated_points = math.ceil(total_distance / step_dist) + len(coords)
+        if estimated_points > MAX_INTERPOLATED_POINTS:
+            raise ValueError(
+                "route is too dense for the selected speed; "
+                f"reduce route length or use at least "
+                f"{total_distance / (MAX_INTERPOLATED_POINTS - 1) / interval_sec * 3.6:.2f} km/h"
+            )
         results: list[dict] = []
         time_offset = 0.0
 

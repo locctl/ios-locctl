@@ -1,6 +1,6 @@
 {
   "name": "@ios-locctl/frontend",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "iOS Virtual Location Simulator",
   "author": "mars",
   "main": "electron/main.js",

@@ -31,8 +31,6 @@ from pymobiledevice3.lockdown import create_using_usbmux, create_using_tcp
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
-from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
-from pymobiledevice3.services.simulate_location import DtSimulateLocation
 from pymobiledevice3.usbmux import list_devices
 
 from config import PROJECT_ROOT
@@ -41,6 +39,7 @@ from services.location_service import (
     DvtLocationService,
     LegacyLocationService,
     LocationService,
+    close_async_resource,
 )
 
 
@@ -83,6 +82,8 @@ class _ActiveConnection:
     location_service: Optional[LocationService] = None
     usbmux_lockdown: object = None  # Original lockdown client (for legacy fallback on iOS 17+)
     tunnel_process: asyncio.subprocess.Process | None = None
+    tunnel_log_task: asyncio.Task | None = None
+    location_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
 class DeviceManager:
@@ -103,6 +104,7 @@ class DeviceManager:
         self._connections: Dict[str, _ActiveConnection] = {}
         self._wifi_ips: Dict[str, str] = {}  # udid -> wifi_ip cache from last scan
         self._lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
 
     async def _log_sidecar_stderr(self, proc: asyncio.subprocess.Process, udid: str) -> None:
         if proc.stderr is None:
@@ -113,7 +115,9 @@ class DeviceManager:
                 return
             logger.warning("tunnel sidecar[%s]: %s", udid, line.decode(errors="replace").rstrip())
 
-    async def _spawn_tunnel_sidecar(self, args: list[str], udid: str) -> tuple[asyncio.subprocess.Process, dict]:
+    async def _spawn_tunnel_sidecar(
+        self, args: list[str], udid: str
+    ) -> tuple[asyncio.subprocess.Process, dict, asyncio.Task]:
         sidecar_cmd, env = _resolve_sidecar_command()
         proc = await asyncio.create_subprocess_exec(
             "sudo",
@@ -126,26 +130,54 @@ class DeviceManager:
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-        if proc.stdout is None:
-            raise RuntimeError("Tunnel sidecar stdout unavailable")
-        line = await proc.stdout.readline()
-        if not line:
-            rc = await proc.wait()
-            detail = ""
-            if proc.stderr is not None:
-                detail = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(detail or f"無法啟動管理員 tunnel helper (exit {rc})")
-        payload = json.loads(line.decode("utf-8"))
-        if payload.get("status") != "ready":
+        try:
+            if proc.stdout is None:
+                raise RuntimeError("Tunnel sidecar stdout unavailable")
+            line = await proc.stdout.readline()
+            if not line:
+                rc = await proc.wait()
+                detail = ""
+                if proc.stderr is not None:
+                    detail = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(detail or f"無法啟動管理員 tunnel helper (exit {rc})")
+            payload = json.loads(line.decode("utf-8"))
+            if payload.get("status") != "ready":
+                raise RuntimeError(
+                    "無法建立裝置通道。請確認已允許管理員權限，且裝置已解鎖並信任這台電腦。"
+                    f" 詳細錯誤: {payload.get('message', 'unknown error')}"
+                )
+            log_task = asyncio.create_task(self._log_sidecar_stderr(proc, udid))
+            return proc, payload, log_task
+        except Exception:
+            await self._stop_tunnel_process(proc)
+            raise
+
+    async def _stop_tunnel_process(self, proc: asyncio.subprocess.Process | None) -> None:
+        """Ask a tunnel helper to exit, then terminate it if it hangs."""
+        if proc is None:
+            return
+        try:
             if proc.stdin is not None:
+                proc.stdin.write(b"stop\n")
+                await proc.stdin.drain()
                 proc.stdin.close()
-            await proc.wait()
-            raise RuntimeError(
-                "無法建立裝置通道。請確認已允許管理員權限，且裝置已解鎖並信任這台電腦。"
-                f" 詳細錯誤: {payload.get('message', 'unknown error')}"
-            )
-        asyncio.create_task(self._log_sidecar_stderr(proc, udid))
-        return proc, payload
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            return
+        except Exception:
+            logger.debug("Tunnel sidecar did not stop gracefully", exc_info=True)
+
+        with suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except Exception:
+            logger.debug("Tunnel sidecar did not terminate promptly", exc_info=True)
+
+    async def _cancel_task(self, task: asyncio.Task | None) -> None:
+        if task is None or task.done():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Discovery
@@ -185,22 +217,26 @@ class DeviceManager:
                     continue
                 seen_udids.add(raw.serial)
 
-                lockdown = await create_using_usbmux(serial=raw.serial)
-                all_values = lockdown.all_values
-                # If device is already connected, report the active connection type
-                active_conn = self._connections.get(raw.serial)
-                if active_conn:
-                    conn_type = active_conn.connection_type
-                info = DeviceInfo(
-                    udid=raw.serial,
-                    name=all_values.get("DeviceName", "Unknown"),
-                    ios_version=all_values.get("ProductVersion", "0.0"),
-                    connection_type=conn_type,
-                )
-                info.is_connected = raw.serial in self._connections
-                devices.append(info)
-                logger.debug("Discovered device %s (%s) running iOS %s via %s (connected=%s)",
-                             info.name, info.udid, info.ios_version, conn_type, info.is_connected)
+                lockdown = None
+                try:
+                    lockdown = await create_using_usbmux(serial=raw.serial)
+                    all_values = lockdown.all_values
+                    # If device is already connected, report the active connection type
+                    active_conn = self._connections.get(raw.serial)
+                    if active_conn:
+                        conn_type = active_conn.connection_type
+                    info = DeviceInfo(
+                        udid=raw.serial,
+                        name=all_values.get("DeviceName", "Unknown"),
+                        ios_version=all_values.get("ProductVersion", "0.0"),
+                        connection_type=conn_type,
+                    )
+                    info.is_connected = raw.serial in self._connections
+                    devices.append(info)
+                    logger.debug("Discovered device %s (%s) running iOS %s via %s (connected=%s)",
+                                 info.name, info.udid, info.ios_version, conn_type, info.is_connected)
+                finally:
+                    await close_async_resource(lockdown)
             except Exception:
                 logger.exception("Failed to query device %s", getattr(raw, "serial", "?"))
 
@@ -275,6 +311,11 @@ class DeviceManager:
     # ------------------------------------------------------------------
 
     async def connect(self, udid: str, wifi_ip: str | None = None) -> None:
+        """Serialize connection attempts so a duplicate cannot orphan a tunnel."""
+        async with self._connect_lock:
+            await self._connect_impl(udid, wifi_ip=wifi_ip)
+
+    async def _connect_impl(self, udid: str, wifi_ip: str | None = None) -> None:
         """
         Establish a connection to device via USB or WiFi.
 
@@ -335,8 +376,12 @@ class DeviceManager:
             logger.exception("Cannot create lockdown client for %s via %s", udid, connection_type)
             raise
 
-        ios_version_str: str = lockdown.all_values.get("ProductVersion", "0.0")
-        device_name: str = lockdown.all_values.get("DeviceName", "Unknown")
+        try:
+            ios_version_str: str = lockdown.all_values.get("ProductVersion", "0.0")
+            device_name: str = lockdown.all_values.get("DeviceName", "Unknown")
+        except Exception:
+            await close_async_resource(lockdown)
+            raise
         ver = _parse_ios_version(ios_version_str)
 
         if ver < (17, 0):
@@ -344,6 +389,7 @@ class DeviceManager:
                 "Refusing connect: %s reports iOS %s, below minimum 17.0",
                 udid, ios_version_str,
             )
+            await close_async_resource(lockdown)
             raise UnsupportedIosVersionError(ios_version_str)
 
         conn = await self._connect_tunnel(udid, lockdown, ios_version_str, device_name)
@@ -362,8 +408,13 @@ class DeviceManager:
         """TCP tunnel for iOS 17+ using a privileged sidecar + RSD."""
         logger.debug("Establishing TCP tunnel for %s (iOS %s)", udid, ios_version)
 
+        proc = None
+        log_task = None
+        rsd = None
         try:
-            proc, tunnel_result = await self._spawn_tunnel_sidecar(["usb", "--udid", udid], udid)
+            proc, tunnel_result, log_task = await self._spawn_tunnel_sidecar(
+                ["usb", "--udid", udid], udid
+            )
 
             logger.info("Tunnel established for %s: %s:%s",
                         udid, tunnel_result["address"], tunnel_result["port"])
@@ -381,12 +432,17 @@ class DeviceManager:
                 rsd=rsd,
                 usbmux_lockdown=lockdown,
                 tunnel_process=proc,
+                tunnel_log_task=log_task,
             )
         except Exception as exc:
             logger.exception("TCP tunnel failed for %s (iOS %s)", udid, ios_version)
+            await close_async_resource(rsd)
+            await self._cancel_task(log_task)
+            await self._stop_tunnel_process(proc)
+            await close_async_resource(lockdown)
             raise RuntimeError(
                 f"無法建立裝置通道 (iOS {ios_version})。{exc}"
-            )
+            ) from exc
 
     # -- WiFi via RemotePairing ----------------------------------------
 
@@ -399,8 +455,11 @@ class DeviceManager:
         """
         logger.debug("Establishing WiFi tunnel to %s at %s:%d", udid, ip, port)
 
+        proc = None
+        log_task = None
+        rsd = None
         try:
-            proc, tunnel_result = await self._spawn_tunnel_sidecar(
+            proc, tunnel_result, log_task = await self._spawn_tunnel_sidecar(
                 ["wifi", "--udid", udid, "--ip", ip, "--port", str(port)],
                 udid,
             )
@@ -430,13 +489,17 @@ class DeviceManager:
                 connection_type="WiFi",
                 rsd=rsd,
                 tunnel_process=proc,
+                tunnel_log_task=log_task,
             )
         except Exception as exc:
             logger.exception("WiFi RemotePairing failed for %s at %s", udid, ip)
+            await close_async_resource(rsd)
+            await self._cancel_task(log_task)
+            await self._stop_tunnel_process(proc)
             raise RuntimeError(
                 f"無法建立 WiFi 連線 ({ip}:{port})。"
                 f"請確認裝置與電腦在同一網段，且已透過 USB 完成配對。{exc}"
-            )
+            ) from exc
 
     # iOS < 17 path removed in v0.1.49 — see UnsupportedIosVersionError.
 
@@ -453,52 +516,62 @@ class DeviceManager:
             logger.warning("Disconnect requested for unknown device %s", udid)
             return
 
-        # Clear any active location simulation first.
-        if conn.location_service is not None:
-            try:
-                await conn.location_service.clear()
-            except Exception:
-                logger.exception("Error clearing location on disconnect for %s", udid)
+        # Serialize with get_location_service() so a disconnect cannot close
+        # the underlying RSD while a DVT instrument is still being created.
+        async with conn.location_lock:
+            # Clear any active location simulation first.
+            if conn.location_service is not None:
+                try:
+                    await asyncio.wait_for(conn.location_service.clear(), timeout=5.0)
+                except Exception:
+                    logger.exception("Error clearing location on disconnect for %s", udid)
 
-        # Shut down the DVT provider if it was opened.
-        if conn.dvt_provider is not None:
+                try:
+                    await conn.location_service.close()
+                except Exception:
+                    logger.exception("Error closing location service for %s", udid)
+
+        # Shut down any provider that was opened outside the location service.
+        if conn.dvt_provider is not None and (
+            conn.location_service is None
+            or getattr(conn.location_service, "_dvt", None) is not conn.dvt_provider
+        ):
             try:
-                await conn.dvt_provider.__aexit__(None, None, None)
+                await close_async_resource(conn.dvt_provider)
             except Exception:
                 logger.exception("Error closing DvtProvider for %s", udid)
 
         # Close RSD.
         if conn.rsd is not None:
             try:
-                await conn.rsd.close()
+                await close_async_resource(conn.rsd)
             except Exception:
                 logger.exception("Error closing RSD for %s", udid)
 
         # Close tunnel context.
         if conn.tunnel_context is not None:
             try:
-                await conn.tunnel_context.__aexit__(None, None, None)
+                await close_async_resource(conn.tunnel_context)
             except Exception:
                 logger.exception("Error closing tunnel for %s", udid)
 
-        if conn.tunnel_process is not None:
-            try:
-                if conn.tunnel_process.stdin is not None:
-                    conn.tunnel_process.stdin.write(b"stop\n")
-                    await conn.tunnel_process.stdin.drain()
-                    conn.tunnel_process.stdin.close()
-                await asyncio.wait_for(conn.tunnel_process.wait(), timeout=5.0)
-            except Exception:
-                logger.exception("Error stopping tunnel sidecar for %s", udid)
-                with suppress(ProcessLookupError):
-                    conn.tunnel_process.terminate()
+        await self._cancel_task(conn.tunnel_log_task)
+        await self._stop_tunnel_process(conn.tunnel_process)
 
         # Close tunnel proxy.
         if conn.tunnel_proxy is not None:
             try:
-                conn.tunnel_proxy.close()
+                await close_async_resource(conn.tunnel_proxy)
             except Exception:
                 logger.exception("Error closing tunnel proxy for %s", udid)
+
+        # The USB lockdown is kept separately for legacy fallback and must be
+        # closed after the tunnel/location services are finished with it.
+        if conn.usbmux_lockdown is not None:
+            try:
+                await close_async_resource(conn.usbmux_lockdown)
+            except Exception:
+                logger.exception("Error closing usbmux lockdown for %s", udid)
 
         logger.info("Disconnected device %s", udid)
 
@@ -525,16 +598,21 @@ class DeviceManager:
                 f"Device {udid} is not connected. Call connect() first."
             )
 
-        if conn.location_service is not None:
-            return conn.location_service
+        async with conn.location_lock:
+            if conn.location_service is not None:
+                return conn.location_service
 
-        # iOS <17 connections are rejected up-front in connect(), so any
-        # active conn here is iOS 17+. The DVT path internally falls back
-        # to LegacyLocationService (com.apple.dt.simulatelocation) on DVT
-        # failure, which still works on many iOS 17+/26 devices.
-        loc = await self._create_dvt_location_service(conn)
-        conn.location_service = loc
-        return loc
+            # iOS <17 connections are rejected up-front in connect(), so any
+            # active conn here is iOS 17+. The DVT path internally falls back
+            # to LegacyLocationService (com.apple.dt.simulatelocation) on DVT
+            # failure, which still works on many iOS 17+/26 devices.
+            loc = await self._create_dvt_location_service(conn)
+            async with self._lock:
+                if self._connections.get(udid) is not conn:
+                    await loc.close()
+                    raise RuntimeError(f"Device {udid} disconnected while opening location service")
+                conn.location_service = loc
+            return loc
 
     async def _ensure_personalized_ddi_mounted(self, conn: _ActiveConnection) -> None:
         """For iOS 17+ devices, make sure the Personalized Developer Disk Image
@@ -634,6 +712,7 @@ class DeviceManager:
         except Exception:
             logger.warning("DDI auto-mount failed; DVT may still fail", exc_info=True)
 
+        dvt = None
         try:
             dvt = DvtProvider(conn.lockdown)
             await dvt.__aenter__()
@@ -641,6 +720,7 @@ class DeviceManager:
             logger.debug("DVT provider opened for %s", conn.udid)
             return DvtLocationService(dvt, lockdown=conn.lockdown)
         except Exception as dvt_exc:
+            await close_async_resource(dvt)
             logger.warning(
                 "DVT location service failed for %s (%s). Falling back to "
                 "legacy DtSimulateLocation over lockdown.",
@@ -689,64 +769,67 @@ class DeviceManager:
 
         import asyncio as _asyncio
         rsd = None
+        stored = False
         last_exc: Exception | None = None
-        # TUN interface routes may take a few seconds to become reachable
-        # after the tunnel process reports ready, so retry with backoff.
-        for attempt in range(1, 11):
-            rsd = RemoteServiceDiscoveryService((rsd_address, rsd_port))
-            try:
-                await rsd.connect()
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                logger.warning(
-                    "RSD connect attempt %d/10 failed (%s): %s",
-                    attempt, exc.__class__.__name__, exc,
-                )
+        try:
+            # TUN interface routes may take a few seconds to become reachable
+            # after the tunnel process reports ready, so retry with backoff.
+            for attempt in range(1, 11):
+                rsd = RemoteServiceDiscoveryService((rsd_address, rsd_port))
                 try:
-                    await rsd.close()
-                except (OSError, ConnectionError):
-                    pass
-                await _asyncio.sleep(min(0.5 * attempt, 2.0))
+                    await rsd.connect()
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "RSD connect attempt %d/10 failed (%s): %s",
+                        attempt, exc.__class__.__name__, exc,
+                    )
+                    await close_async_resource(rsd)
+                    await _asyncio.sleep(min(0.5 * attempt, 2.0))
 
-        if last_exc is not None:
-            logger.error("Failed to connect to RSD at %s:%d after retries", rsd_address, rsd_port)
-            raise RuntimeError(
-                f"無法連線到 WiFi tunnel RSD ({rsd_address}:{rsd_port})。"
-                "請確認 wifi_tunnel.py 正在執行且 tunnel 仍然活躍。"
-            ) from last_exc
+            if last_exc is not None:
+                logger.error("Failed to connect to RSD at %s:%d after retries", rsd_address, rsd_port)
+                raise RuntimeError(
+                    f"無法連線到 WiFi tunnel RSD ({rsd_address}:{rsd_port})。"
+                    "請確認 wifi_tunnel.py 正在執行且 tunnel 仍然活躍。"
+                ) from last_exc
 
-        peer = rsd.peer_info or {}
-        props = peer.get("Properties", {})
-        udid = props.get("UniqueDeviceID", "")
-        ios_version_str = props.get("OSVersion", "0.0")
-        device_name = props.get("DeviceClass", "iPhone")
+            peer = rsd.peer_info or {}
+            props = peer.get("Properties", {})
+            udid = props.get("UniqueDeviceID", "")
+            ios_version_str = props.get("OSVersion", "0.0")
+            device_name = props.get("DeviceClass", "iPhone")
 
-        if udid in self._connections:
-            await self.disconnect(udid)
+            if udid in self._connections:
+                await self.disconnect(udid)
 
-        conn = _ActiveConnection(
-            udid=udid,
-            lockdown=rsd,
-            ios_version=ios_version_str,
-            device_name=device_name,
-            connection_type="Network",
-            rsd=rsd,
-        )
+            conn = _ActiveConnection(
+                udid=udid,
+                lockdown=rsd,
+                ios_version=ios_version_str,
+                device_name=device_name,
+                connection_type="Network",
+                rsd=rsd,
+            )
 
-        async with self._lock:
-            self._connections[udid] = conn
+            async with self._lock:
+                self._connections[udid] = conn
+            stored = True
 
-        logger.info("WiFi tunnel connected to %s (iOS %s)", udid, ios_version_str)
+            logger.info("WiFi tunnel connected to %s (iOS %s)", udid, ios_version_str)
 
-        return DeviceInfo(
-            udid=udid,
-            name=device_name,
-            ios_version=ios_version_str,
-            connection_type="Network",
-            is_connected=True,
-        )
+            return DeviceInfo(
+                udid=udid,
+                name=device_name,
+                ios_version=ios_version_str,
+                connection_type="Network",
+                is_connected=True,
+            )
+        finally:
+            if not stored:
+                await close_async_resource(rsd)
 
     async def scan_wifi_devices(
         self,
@@ -785,21 +868,25 @@ class DeviceManager:
                 # Port is open — try a quick lockdown to get device info
                 try:
                     pair_rec = _load_pair_record()
-                    lockdown = await asyncio.wait_for(
-                        create_using_tcp(
-                            ip,
-                            pair_record=pair_rec,
-                            autopair=pair_rec is None,
-                        ),
-                        timeout=5.0,
-                    )
-                    vals = lockdown.all_values
-                    return {
-                        "ip": ip,
-                        "name": vals.get("DeviceName", "Unknown"),
-                        "udid": vals.get("UniqueDeviceID", lockdown.udid or ""),
-                        "ios_version": vals.get("ProductVersion", "0.0"),
-                    }
+                    lockdown = None
+                    try:
+                        lockdown = await asyncio.wait_for(
+                            create_using_tcp(
+                                ip,
+                                pair_record=pair_rec,
+                                autopair=pair_rec is None,
+                            ),
+                            timeout=5.0,
+                        )
+                        vals = lockdown.all_values
+                        return {
+                            "ip": ip,
+                            "name": vals.get("DeviceName", "Unknown"),
+                            "udid": vals.get("UniqueDeviceID", lockdown.udid or ""),
+                            "ios_version": vals.get("ProductVersion", "0.0"),
+                        }
+                    finally:
+                        await close_async_resource(lockdown)
                 except Exception:
                     # Port open but lockdown failed — still report it
                     return {"ip": ip, "name": "iOS Device", "udid": "", "ios_version": ""}

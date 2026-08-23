@@ -26,6 +26,7 @@ from core.joystick import JoystickHandler
 from core.multi_stop import MultiStopNavigator
 from core.random_walk import RandomWalkHandler
 from core.restore import RestoreHandler
+from services.location_service import DeviceLostError
 
 logger = logging.getLogger(__name__)
 
@@ -103,14 +104,16 @@ class SimulationEngine:
         used to push realtime events over WebSocket.
     """
 
-    def __init__(self, location_service, event_callback=None) -> None:
+    def __init__(self, location_service, event_callback=None, on_device_lost=None) -> None:
         self.location_service = location_service
         self.state: SimulationState = SimulationState.IDLE
         self.current_position: Coordinate | None = None
         self.event_callback = event_callback
+        self.on_device_lost = on_device_lost
 
         # Task management
         self._active_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
         self._paused_from: SimulationState | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set = running, clear = paused
@@ -156,15 +159,72 @@ class SimulationEngine:
         """Instantly move to a coordinate."""
         return await self._teleport_handler.teleport(lat, lng)
 
+    def start_background(self, coro) -> asyncio.Task:
+        """Start a public movement operation and retain its task.
+
+        API handlers return before route planning finishes.  Keeping the
+        outer task here means a stop/restore can cancel a request that has not
+        reached ``_run_handler`` yet, instead of only cancelling the inner
+        movement task after it starts.
+        """
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+
+        def _discard(done_task: asyncio.Task) -> None:
+            self._background_tasks.discard(done_task)
+            if not done_task.cancelled():
+                try:
+                    exc = done_task.exception()
+                except asyncio.CancelledError:
+                    return
+                if exc is not None:
+                    logger.error(
+                        "Background simulation task failed",
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+
+        task.add_done_callback(_discard)
+        return task
+
+    def has_active_work(self) -> bool:
+        """Return whether any movement or pending public operation is active."""
+        return (
+            self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED)
+            or self._joystick.is_active
+            or (
+                self._active_task is not None
+                and not self._active_task.done()
+            )
+            or any(not task.done() for task in self._background_tasks)
+        )
+
     async def _run_handler(self, coro, label: str) -> None:
         """Run a simulation handler coroutine with uniform cleanup.
         Any exception or cancellation forces the engine back to IDLE and
         notifies the frontend, preventing UI desync after a crash / drop."""
-        self._active_task = asyncio.create_task(coro)
+        task = asyncio.create_task(coro)
+        self._active_task = task
+        device_lost = None
         try:
-            await self._active_task
+            await task
         except asyncio.CancelledError:
             logger.info("%s cancelled", label)
+        except DeviceLostError as exc:
+            device_lost = exc
+            logger.exception("%s lost the device connection", label)
+            self._stop_event.set()
+            self.state = SimulationState.DISCONNECTED
+            try:
+                await self._emit("device_disconnected", {
+                    "reason": "device_lost",
+                    "error": str(exc),
+                })
+            except Exception:
+                logger.exception("Failed to emit device_disconnected after %s", label)
+            try:
+                await self._emit("state_change", {"state": self.state.value})
+            except Exception:
+                logger.exception("Failed to emit disconnected state after %s", label)
         except Exception as exc:
             logger.exception("%s failed unexpectedly", label)
             try:
@@ -172,7 +232,8 @@ class SimulationEngine:
             except Exception:
                 logger.exception("Failed to emit simulation_error after %s", label)
         finally:
-            self._active_task = None
+            if self._active_task is task:
+                self._active_task = None
             # Force state back to IDLE if a handler crashed / was cancelled
             # mid-flight so the UI doesn't stay stuck showing "navigating".
             if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
@@ -181,6 +242,13 @@ class SimulationEngine:
                     await self._emit("state_change", {"state": self.state.value})
                 except Exception:
                     logger.exception("Failed to emit idle state_change after %s", label)
+            if device_lost is not None:
+                if self.on_device_lost is not None:
+                    try:
+                        await self.on_device_lost(device_lost)
+                    except Exception:
+                        logger.exception("Device-lost cleanup callback failed")
+                logger.warning("%s stopped because the device connection was lost", label)
 
     async def navigate(
         self, dest: Coordinate, mode: MovementMode,
@@ -357,14 +425,29 @@ class SimulationEngine:
         if self._joystick.is_active:
             await self._joystick.stop()
 
-        # Cancel and await the active task
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
+        current_task = asyncio.current_task()
+
+        # Cancel the inner handler task first.  The outer API task normally
+        # awaits it, so cancellation propagates; pending API tasks that have
+        # not entered ``_run_handler`` are cancelled below as well.
+        active_task = self._active_task
+        if active_task is not None and active_task is not current_task and not active_task.done():
+            active_task.cancel()
             try:
-                await self._active_task
+                await active_task
             except asyncio.CancelledError:
                 pass
+        if self._active_task is active_task:
             self._active_task = None
+
+        pending_background = [
+            task for task in self._background_tasks
+            if task is not current_task and not task.done()
+        ]
+        for task in pending_background:
+            task.cancel()
+        if pending_background:
+            await asyncio.gather(*pending_background, return_exceptions=True)
 
         if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
             self.state = SimulationState.IDLE
@@ -559,6 +642,11 @@ class SimulationEngine:
                             "position push failed (attempt %d/3): %s", attempt + 1, exc,
                         )
                         await asyncio.sleep(0.5 * (attempt + 1))
+                    except DeviceLostError:
+                        # Do not downgrade a confirmed device loss to the
+                        # generic route-push error; _run_handler must invoke
+                        # the full connection/resource cleanup callback.
+                        raise
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -676,7 +764,7 @@ class SimulationEngine:
 
     async def _ensure_stopped(self) -> None:
         """Make sure no movement is active before starting a new one."""
-        if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
+        if self.has_active_work():
             await self.stop()
         self._stop_event.clear()
         # Fresh session — let the next handler resolve speed from its own

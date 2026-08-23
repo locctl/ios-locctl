@@ -75,7 +75,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     headers: { 'Content-Type': 'application/json' },
   }
   if (body !== undefined) opts.body = JSON.stringify(body)
-  const res = await fetchWithRetry(`${API}${path}`, opts)
+  // A lost POST response must not be replayed: connect, navigate and restore
+  // all have device-side effects. Reads are safe to retry during startup.
+  const retryable = ['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())
+  const res = await fetchWithRetry(`${API}${path}`, opts, retryable ? 15 : 1)
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(formatError(err.detail, res.statusText))

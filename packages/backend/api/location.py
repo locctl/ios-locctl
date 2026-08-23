@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from services.location_service import DeviceLostError
 
@@ -55,6 +55,11 @@ async def _engine():
             return app_state.simulation_engine
     except Exception:
         _log.exception("Engine rebuild failed for %s", target_udid)
+        try:
+            await app_state.stop_engine(forget_position=True)
+            await dm.disconnect(target_udid)
+        except Exception:
+            _log.exception("Engine rebuild cleanup failed for %s", target_udid)
 
     raise HTTPException(
         status_code=503,
@@ -77,14 +82,16 @@ async def _handle_device_lost(exc: Exception) -> "HTTPException":
 
     dm = app_state.device_manager
     lost_udids = list(dm._connections.keys())
+    try:
+        await app_state.stop_engine(forget_position=True)
+    except Exception:
+        _log.exception("device_lost cleanup: stop simulation failed")
     for udid in lost_udids:
         try:
             await dm.disconnect(udid)
             _log.info("device_lost cleanup: disconnected %s", udid)
         except Exception:
             _log.exception("device_lost cleanup: disconnect failed for %s", udid)
-
-    app_state.simulation_engine = None
 
     try:
         await broadcast("device_disconnected", {
@@ -118,9 +125,9 @@ def _coord_fmt():
 
 class ApplySpeedRequest(BaseModel):
     mode: MovementMode = MovementMode.WALKING
-    speed_kmh: float | None = None
-    speed_min_kmh: float | None = None
-    speed_max_kmh: float | None = None
+    speed_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_min_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
+    speed_max_kmh: float | None = Field(default=None, ge=0.1, le=300.0)
 
 
 @router.post("/apply-speed")
@@ -191,9 +198,8 @@ async def teleport(req: TeleportRequest):
 
 @router.post("/navigate")
 async def navigate(req: NavigateRequest):
-    import asyncio
     engine = await _engine()
-    asyncio.create_task(engine.navigate(
+    engine.start_background(engine.navigate(
         Coordinate(lat=req.lat, lng=req.lng), req.mode,
         direct_route=req.direct_route,
         speed_kmh=req.speed_kmh,
@@ -204,9 +210,8 @@ async def navigate(req: NavigateRequest):
 
 @router.post("/loop")
 async def loop(req: LoopRequest):
-    import asyncio
     engine = await _engine()
-    asyncio.create_task(engine.start_loop(
+    engine.start_background(engine.start_loop(
         req.waypoints, req.mode,
         direct_route=req.direct_route,
         speed_kmh=req.speed_kmh,
@@ -218,9 +223,8 @@ async def loop(req: LoopRequest):
 
 @router.post("/multistop")
 async def multi_stop(req: MultiStopRequest):
-    import asyncio
     engine = await _engine()
-    asyncio.create_task(engine.multi_stop(
+    engine.start_background(engine.multi_stop(
         req.waypoints, req.mode, req.stop_duration, req.loop,
         direct_route=req.direct_route,
         speed_kmh=req.speed_kmh,
@@ -232,9 +236,8 @@ async def multi_stop(req: MultiStopRequest):
 
 @router.post("/randomwalk")
 async def random_walk(req: RandomWalkRequest):
-    import asyncio
     engine = await _engine()
-    asyncio.create_task(engine.random_walk(
+    engine.start_background(engine.random_walk(
         req.center, req.radius_m, req.mode,
         direct_route=req.direct_route,
         speed_kmh=req.speed_kmh,
@@ -284,6 +287,8 @@ async def resume():
 async def restore():
     engine = await _engine()
     await engine.restore()
+    from main import app_state
+    app_state.clear_last_position()
     return {"status": "restored"}
 
 
@@ -303,6 +308,8 @@ async def stop_simulation():
     prefer /stop (movement only) or /restore (clear location)."""
     engine = await _engine()
     await engine.restore()
+    from main import app_state
+    app_state.clear_last_position()
     return {"status": "stopped"}
 
 

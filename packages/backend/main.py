@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -48,6 +49,7 @@ class AppState:
         self.route_manager = RouteManager()
         self.coord_formatter = CoordinateFormatter()
         self.reconnect_manager = None
+        self._engine_lock = asyncio.Lock()
         self._last_position = None
         self._last_save_time = 0
         self._load_settings()
@@ -58,7 +60,16 @@ class AppState:
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 pos = data.get("last_position")
                 if pos:
-                    self._last_position = pos
+                    # A previous sudo-launched dev build can leave this file
+                    # root-owned. Do not trust an unwritable stale location:
+                    # it cannot be cleared persistently by the normal user.
+                    if os.access(SETTINGS_FILE, os.W_OK):
+                        self._last_position = pos
+                    else:
+                        logger.warning(
+                            "Ignoring last_position from unwritable settings file %s",
+                            SETTINGS_FILE,
+                        )
                 fmt = data.get("coord_format")
                 if fmt:
                     from models.schemas import CoordinateFormat
@@ -95,51 +106,96 @@ class AppState:
             self._last_save_time = now
             self.save_settings()
 
+    def clear_last_position(self):
+        """Forget the persisted simulated position after a successful restore."""
+        self._last_position = None
+        self._last_save_time = 0
+        self.save_settings()
+
     async def create_engine_for_device(self, udid: str):
         """Create a SimulationEngine for the connected device."""
         from core.simulation_engine import SimulationEngine
         from api.websocket import broadcast
 
-        loc_service = await self.device_manager.get_location_service(udid)
+        async with self._engine_lock:
+            old_engine = self.simulation_engine
+            if old_engine is not None:
+                await old_engine.stop()
+                self.simulation_engine = None
 
-        async def event_callback(event_type: str, data: dict):
-            await broadcast(event_type, data)
-            if event_type == "position_update" and "lat" in data:
-                self.update_last_position(data["lat"], data["lng"])
+            loc_service = await self.device_manager.get_location_service(udid)
 
-        self.simulation_engine = SimulationEngine(loc_service, event_callback)
+            async def event_callback(event_type: str, data: dict):
+                await broadcast(event_type, data)
+                if event_type == "position_update" and "lat" in data:
+                    self.update_last_position(data["lat"], data["lng"])
 
-        # Set initial position and push to device
-        init = self.get_initial_position()
-        from models.schemas import Coordinate
-        self.simulation_engine.current_position = Coordinate(
-            lat=init["lat"], lng=init["lng"]
-        )
+            async def device_lost_callback(_exc: Exception):
+                """Release all app-side resources after a background task loses the device."""
+                try:
+                    await self.stop_engine(forget_position=True)
+                except Exception:
+                    logger.exception("Background device-lost engine cleanup failed")
+                try:
+                    await self.device_manager.disconnect(udid)
+                except Exception:
+                    logger.exception("Background device-lost connection cleanup failed for %s", udid)
 
-        # Actually simulate the position on the device
-        try:
-            await loc_service.set(init["lat"], init["lng"])
-            logger.info("Initial position set on device: (%.6f, %.6f)", init["lat"], init["lng"])
-        except Exception as exc:
-            # Don't leave a half-constructed engine behind — the location
-            # service channel is broken; drop the engine so _engine() will
-            # lazy-rebuild on the next movement command instead of reusing
-            # a dead service. Broadcast so the UI knows.
-            logger.exception("Failed to push initial position to device; clearing engine")
-            self.simulation_engine = None
+            self.simulation_engine = SimulationEngine(
+                loc_service,
+                event_callback,
+                on_device_lost=device_lost_callback,
+            )
+
+            # Set initial position and push to device
+            init = self.get_initial_position()
+            from models.schemas import Coordinate
+            self.simulation_engine.current_position = Coordinate(
+                lat=init["lat"], lng=init["lng"]
+            )
+
+            # Actually simulate the position on the device
             try:
-                await broadcast("device_error", {
-                    "udid": udid,
-                    "stage": "initial_position",
-                    "error": f"{exc.__class__.__name__}: {exc}",
-                })
-            except Exception:
-                pass
+                await loc_service.set(init["lat"], init["lng"])
+                logger.info("Initial position set on device: (%.6f, %.6f)", init["lat"], init["lng"])
+            except Exception as exc:
+                logger.exception("Failed to push initial position to device; clearing engine")
+                self.simulation_engine = None
+                try:
+                    await broadcast("device_error", {
+                        "udid": udid,
+                        "stage": "initial_position",
+                        "error": f"{exc.__class__.__name__}: {exc}",
+                    })
+                except Exception:
+                    pass
+                raise
 
-        # Setup reconnect manager
-        self.reconnect_manager = ReconnectManager(self.device_manager)
+            # Setup reconnect manager
+            self.reconnect_manager = ReconnectManager(self.device_manager)
 
-        logger.info("Simulation engine created for device %s", udid)
+            logger.info("Simulation engine created for device %s", udid)
+
+    async def stop_engine(self, *, forget_position: bool = False):
+        """Stop and detach the current simulation engine safely.
+
+        ``forget_position`` is used when the device connection is being
+        dropped.  In that case the process may no longer be able to send the
+        device-side clear command, so retaining the last point would make a
+        later reconnect replay stale state.
+        """
+        async with self._engine_lock:
+            engine = self.simulation_engine
+            try:
+                if engine is not None:
+                    await engine.stop()
+            finally:
+                self.simulation_engine = None
+                if forget_position:
+                    self.clear_last_position()
+                    await self.cooldown_timer.dismiss()
+                    if self.reconnect_manager is not None:
+                        self.reconnect_manager.cancel()
 
 
 app_state = AppState()
@@ -198,10 +254,10 @@ async def _usbmux_presence_watchdog():
                 for udid in lost_now:
                     miss_counts.pop(udid, None)
                     try:
+                        await app_state.stop_engine(forget_position=True)
                         await dm.disconnect(udid)
                     except Exception:
                         logger.exception("watchdog: disconnect failed for %s", udid)
-                app_state.simulation_engine = None
                 try:
                     await broadcast("device_disconnected", {
                         "udids": lost_now,
@@ -242,6 +298,7 @@ async def lifespan(application: FastAPI):
     except (asyncio.CancelledError, Exception):
         pass
 
+    await app_state.stop_engine(forget_position=True)
     app_state.save_settings()
     await app_state.device_manager.disconnect_all()
     logger.info("Shut down")

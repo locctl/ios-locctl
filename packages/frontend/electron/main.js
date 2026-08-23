@@ -115,12 +115,12 @@ async function stopBackend() {
   try {
     proc.kill('SIGTERM')
   } catch {}
-  // Give it 5s to clean up, then SIGKILL
+  // Give it 10s to clean up device/tunnel resources, then SIGKILL
   await new Promise((resolve) => {
     const killer = setTimeout(() => {
       try { proc.kill('SIGKILL') } catch {}
       resolve()
-    }, 5000)
+    }, 10000)
     proc.on('exit', () => { clearTimeout(killer); resolve() })
   })
 }
