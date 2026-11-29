@@ -129,4 +129,4 @@ DEFAULT_LOCATION = {"lat": 25.0375, "lng": 121.5637}
 
 # Server
 API_HOST = "127.0.0.1"
-API_PORT = 8777
+API_PORT = int(os.environ.get("IOSLOCCTL_PORT", "8777"))

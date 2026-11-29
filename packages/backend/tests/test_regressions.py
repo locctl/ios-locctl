@@ -353,5 +353,57 @@ class TunnelCleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
             await service.clear()
 
 
+class RestoreEndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_without_device_forgets_position_and_succeeds(self):
+        import main
+        from api import location as loc_api
+
+        main.app_state.simulation_engine = None
+        main.app_state.device_manager._connections.clear()
+        main.app_state._last_position = {"lat": 1.0, "lng": 2.0}
+        with patch.object(main.app_state, "save_settings"):
+            result = await loc_api.restore()
+        self.assertEqual(result["status"], "restored")
+        self.assertFalse(result["device_connected"])
+        self.assertIsNone(main.app_state._last_position)
+
+    async def test_restore_during_unplug_runs_device_lost_cleanup(self):
+        import main
+        from fastapi import HTTPException
+        from api import location as loc_api
+
+        class UnpluggedService(FakeLocationService):
+            async def clear(self) -> None:
+                raise DeviceLostError("USB unplugged")
+
+        engine = SimulationEngine(UnpluggedService())
+        main.app_state.simulation_engine = engine
+        main.app_state._last_position = {"lat": 1.0, "lng": 2.0}
+        with patch.object(main.app_state, "save_settings"):
+            with self.assertRaises(HTTPException) as ctx:
+                await loc_api.restore()
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.detail["code"], "device_lost")
+        self.assertIsNone(main.app_state.simulation_engine)
+        self.assertIsNone(main.app_state._last_position)
+
+    async def test_restore_success_clears_device_and_saved_position(self):
+        import main
+        from api import location as loc_api
+
+        svc = FakeLocationService()
+        engine = SimulationEngine(svc)
+        engine.current_position = Coordinate(lat=25.0, lng=121.0)
+        main.app_state.simulation_engine = engine
+        main.app_state._last_position = {"lat": 25.0, "lng": 121.0}
+        with patch.object(main.app_state, "save_settings"):
+            result = await loc_api.restore()
+        self.assertEqual(result, {"status": "restored", "device_connected": True})
+        self.assertEqual(svc.clear_calls, 1)
+        self.assertIsNone(engine.current_position)
+        self.assertIsNone(main.app_state._last_position)
+        main.app_state.simulation_engine = None
+
+
 if __name__ == "__main__":
     unittest.main()

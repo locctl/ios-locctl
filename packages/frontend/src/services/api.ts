@@ -217,6 +217,7 @@ export const checkSyncDiff = () =>
   request<SyncCheckResult>('GET', '/api/bookmarks/sync/check')
 
 export const openLog = () => request<{ status: string; path: string }>('POST', '/api/system/open-log')
+export const getDiagnostics = () => request<{ text: string }>('GET', '/api/system/diagnostics')
 export const openLogFolder = () => request<{ status: string; path: string }>('POST', '/api/system/open-log-folder')
 
 // ── Setup wizard (Phase E) ────────────────────────────────────────

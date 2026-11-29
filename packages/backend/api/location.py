@@ -283,13 +283,50 @@ async def resume():
     return {"status": "resumed"}
 
 
+async def _restore_and_forget():
+    """Clear the simulated location and forget the persisted position.
+
+    * No device connected (already unplugged): there is nothing left to clear
+      over the wire, so forget the stale spoofed position (otherwise a later
+      reconnect would replay it) and report success instead of an error the
+      user can do nothing about.
+    * Device disappears *during* the clear: run the normal device-lost cleanup
+      so the UI/engine state does not get stuck.
+    """
+    from main import app_state
+    import logging as _logging
+    _log = _logging.getLogger("ios-locctl")
+
+    try:
+        engine = await _engine()
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        if exc.status_code == 400 and detail.get("code") == "no_device":
+            _log.warning("Restore requested with no connected device; forgetting saved position")
+            app_state.clear_last_position()
+            return {"status": "restored", "device_connected": False}
+        raise
+
+    try:
+        await engine.restore()
+    except HTTPException:
+        raise
+    except Exception as e:
+        _log.exception("Restore failed")
+        cause = e
+        while cause is not None:
+            if isinstance(cause, DeviceLostError):
+                raise (await _handle_device_lost(cause))
+            cause = cause.__cause__
+        raise HTTPException(status_code=500, detail=str(e))
+
+    app_state.clear_last_position()
+    return {"status": "restored", "device_connected": True}
+
+
 @router.post("/restore")
 async def restore():
-    engine = await _engine()
-    await engine.restore()
-    from main import app_state
-    app_state.clear_last_position()
-    return {"status": "restored"}
+    return await _restore_and_forget()
 
 
 @router.post("/stop")
@@ -306,10 +343,7 @@ async def stop_movement():
 async def stop_simulation():
     """Legacy endpoint: stop + restore. Kept for backwards compatibility,
     prefer /stop (movement only) or /restore (clear location)."""
-    engine = await _engine()
-    await engine.restore()
-    from main import app_state
-    app_state.clear_last_position()
+    await _restore_and_forget()
     return {"status": "stopped"}
 
 

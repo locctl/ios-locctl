@@ -21,21 +21,72 @@ from services.routes import RouteManager
 # Configure logging
 _log_fmt = "%(asctime)s [%(name)s] %(levelname)s: %(message)s"
 _log_dir = Path.home() / ".ios-locctl" / "logs"
+LOG_FILE: Path | None = None
+_handlers = [logging.StreamHandler()]
 try:
     _log_dir.mkdir(parents=True, exist_ok=True)
-    _file_handler = RotatingFileHandler(
-        _log_dir / "backend.log",
-        maxBytes=2 * 1024 * 1024,  # 2 MB
-        backupCount=3,
-        encoding="utf-8",
-    )
-    _file_handler.setFormatter(logging.Formatter(_log_fmt))
-    _file_handler.setLevel(logging.INFO)
-    _handlers = [logging.StreamHandler(), _file_handler]
+    # A previous `sudo` dev run can leave backend.log root-owned; a normal-user
+    # (packaged) backend then cannot open it. Fall back to a per-uid file so
+    # logging (and the diagnostics report) never silently disappears.
+    for _name in ("backend.log", f"backend-{os.getuid()}.log"):
+        try:
+            _file_handler = RotatingFileHandler(
+                _log_dir / _name,
+                maxBytes=2 * 1024 * 1024,  # 2 MB
+                backupCount=3,
+                encoding="utf-8",
+            )
+        except OSError:
+            continue
+        _file_handler.setFormatter(logging.Formatter(_log_fmt))
+        _file_handler.setLevel(logging.INFO)
+        _handlers.append(_file_handler)
+        LOG_FILE = _log_dir / _name
+        break
 except Exception:
-    _handlers = [logging.StreamHandler()]
+    pass
 logging.basicConfig(level=logging.INFO, format=_log_fmt, handlers=_handlers, force=True)
 logger = logging.getLogger("ios-locctl")
+
+
+def _install_crash_logging() -> None:
+    """Make sure uncaught errors land in the log file, not just on a console
+    nobody sees in the packaged app."""
+    import sys
+    import threading
+
+    def _hook(exc_type, exc, tb):
+        logger.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+    sys.excepthook = _hook
+    threading.excepthook = lambda a: logger.critical(
+        "Uncaught thread exception in %s", getattr(a.thread, "name", "?"),
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback),
+    )
+
+
+def _log_startup_banner() -> None:
+    import platform
+    import sys
+    from importlib.metadata import version as _v
+
+    def pv(n):
+        try:
+            return _v(n)
+        except Exception:
+            return "?"
+
+    logger.info(
+        "=== ios-locctl backend start === frozen=%s euid=%s macOS=%s arch=%s python=%s "
+        "pymobiledevice3=%s log=%s",
+        getattr(sys, "frozen", False), os.geteuid(), platform.mac_ver()[0],
+        platform.machine(), sys.version.split()[0], pv("pymobiledevice3"), LOG_FILE,
+    )
+    if LOG_FILE is None:
+        logger.error("Could not open any log file in %s; logging to console only", _log_dir)
+
+
+_install_crash_logging()
 
 
 class AppState:
@@ -277,6 +328,12 @@ async def _usbmux_presence_watchdog():
 async def lifespan(application: FastAPI):
     import asyncio
     # ── Startup ──
+    _log_startup_banner()
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, ctx: logger.error(
+            "Unhandled asyncio error: %s", ctx.get("message"), exc_info=ctx.get("exception")
+        )
+    )
     logger.info("Starting backend services…")
     try:
         devices = await app_state.device_manager.discover_devices()
@@ -347,4 +404,7 @@ async def root():
 
 if __name__ == "__main__":
     # Disable uvloop — incompatible with Python 3.13 TLS-PSK (WiFi RemotePairing)
-    uvicorn.run("main:app", host=API_HOST, port=API_PORT, reload=False, loop="asyncio")
+    # log_config=None: let uvicorn errors propagate to our root logger (file);
+    # access_log=False: the UI polls constantly and would flood the file.
+    uvicorn.run("main:app", host=API_HOST, port=API_PORT, reload=False, loop="asyncio",
+                log_config=None, access_log=False)

@@ -43,6 +43,28 @@ let backendProc = null
 let backendReady = false
 let backendStartupError = null
 
+// Persist Electron + raw backend stdout/stderr so a backend that dies before
+// its own file logging is up (import error, permission, quarantine) still
+// leaves evidence. Truncate when large so it can't grow forever.
+let electronLog = null
+function initElectronLog() {
+  try {
+    const dir = path.join(os.homedir(), '.ios-locctl', 'logs')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'electron.log')
+    try {
+      if (fs.statSync(file).size > 2 * 1024 * 1024) fs.writeFileSync(file, '')
+    } catch {}
+    electronLog = fs.createWriteStream(file, { flags: 'a' })
+    electronLog.on('error', () => { electronLog = null })
+  } catch {}
+}
+function elog(...args) {
+  const line = `${new Date().toISOString()} ${args.map(String).join(' ')}\n`
+  try { electronLog && electronLog.write(line) } catch {}
+  console.log(...args)
+}
+
 function resolveBackendExe() {
   // In a packaged build, extraResources places files under process.resourcesPath
   // (e.g.  .../resources/backend/ios-locctl-backend).  In dev, we don't spawn;
@@ -76,8 +98,10 @@ function startBackend() {
   ensureExecutable(askpass)
   ensureExecutable(exe)
 
-  console.log('[electron] spawning backend:', exe)
-  console.log('[electron] askpass:', askpass)
+  elog('[electron] version', app.getVersion(), 'electron', process.versions.electron,
+    'arch', process.arch, 'packaged', app.isPackaged)
+  elog('[electron] spawning backend:', exe, 'exists=', fs.existsSync(exe))
+  elog('[electron] askpass:', askpass, 'exists=', askpass ? fs.existsSync(askpass) : false)
 
   // Pipe through env so the bundled backend's _resolve_sidecar_command()
   // (see packages/backend/core/device_manager.py) finds askpass via SUDO_ASKPASS
@@ -93,17 +117,23 @@ function startBackend() {
     stdio: ['ignore', 'pipe', 'pipe'],
     env,
   })
-  backendProc.stdout.on('data', (d) => process.stdout.write(`[backend] ${d}`))
-  backendProc.stderr.on('data', (d) => process.stderr.write(`[backend] ${d}`))
+  backendProc.stdout.on('data', (d) => {
+    process.stdout.write(`[backend] ${d}`)
+    try { electronLog && electronLog.write(`[backend:out] ${d}`) } catch {}
+  })
+  backendProc.stderr.on('data', (d) => {
+    process.stderr.write(`[backend] ${d}`)
+    try { electronLog && electronLog.write(`[backend:err] ${d}`) } catch {}
+  })
   backendProc.on('exit', (code, signal) => {
-    console.log('[electron] backend exited code=', code, 'signal=', signal)
+    elog('[electron] backend exited code=', code, 'signal=', signal)
     backendProc = null
     if (!backendReady && code !== 0 && code !== null) {
       backendStartupError = `backend exited with code ${code}`
     }
   })
   backendProc.on('error', (err) => {
-    console.error('[electron] backend spawn error:', err)
+    elog('[electron] backend spawn error:', err && err.message)
     backendStartupError = err.message
   })
 }
@@ -240,6 +270,8 @@ async function createWindow() {
   }
 }
 
+initElectronLog()
+process.on('uncaughtException', (e) => elog('[electron] uncaughtException', e && e.stack))
 app.whenReady().then(createWindow)
 app.on('window-all-closed', async () => {
   await stopBackend()

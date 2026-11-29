@@ -67,6 +67,32 @@ def _parse_ios_version(version_string: str) -> tuple[int, ...]:
         return (0, 0)
 
 
+async def _connect_rsd_with_retry(address: str, port: int, attempts: int = 8) -> RemoteServiceDiscoveryService:
+    """Connect to the RSD endpoint inside the freshly created tunnel.
+
+    The tunnel is created by a root sidecar; the TUN route can take a moment
+    to become reachable from this (possibly non-root) process, and macOS Local
+    Network privacy may also block it. Retry with backoff and log every failure
+    so the diagnostics report shows the real cause.
+    """
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        rsd = RemoteServiceDiscoveryService((address, port))
+        try:
+            await asyncio.wait_for(rsd.connect(), timeout=10.0)
+            return rsd
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            logger.warning(
+                "RSD connect %s:%s attempt %d/%d failed (%s: %s)",
+                address, port, attempt, attempts, exc.__class__.__name__, exc,
+            )
+            await close_async_resource(rsd)
+            await asyncio.sleep(min(0.5 * attempt, 2.0))
+    assert last is not None
+    raise last
+
+
 @dataclass
 class _ActiveConnection:
     """Internal bookkeeping for a single connected device."""
@@ -103,6 +129,7 @@ class DeviceManager:
     def __init__(self) -> None:
         self._connections: Dict[str, _ActiveConnection] = {}
         self._wifi_ips: Dict[str, str] = {}  # udid -> wifi_ip cache from last scan
+        self._wifi_ports: Dict[str, int] = {}  # udid -> RemotePairing port from mDNS
         self._lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
 
@@ -119,6 +146,11 @@ class DeviceManager:
         self, args: list[str], udid: str
     ) -> tuple[asyncio.subprocess.Process, dict, asyncio.Task]:
         sidecar_cmd, env = _resolve_sidecar_command()
+        logger.info(
+            "Spawning tunnel sidecar for %s: %s %s (SUDO_ASKPASS=%s exists=%s sidecar exists=%s)",
+            udid, sidecar_cmd[0], " ".join(args), env.get("SUDO_ASKPASS"),
+            os.path.exists(env.get("SUDO_ASKPASS", "")), os.path.exists(sidecar_cmd[-1]),
+        )
         proc = await asyncio.create_subprocess_exec(
             "sudo",
             "-A",
@@ -139,6 +171,11 @@ class DeviceManager:
                 detail = ""
                 if proc.stderr is not None:
                     detail = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                logger.error(
+                    "Tunnel sidecar exited rc=%s before ready; stderr=%r "
+                    "(sudo password cancelled / wrong / askpass blocked / binary not executable?)",
+                    rc, detail,
+                )
                 raise RuntimeError(detail or f"無法啟動管理員 tunnel helper (exit {rc})")
             payload = json.loads(line.decode("utf-8"))
             if payload.get("status") != "ready":
@@ -254,39 +291,47 @@ class DeviceManager:
                 # Scan mDNS for RemotePairing devices (timeout 2s to avoid blocking)
                 mdns_devices = await browse_remotepairing(timeout=2.0)
 
+                # mDNS may answer the same device several times; dedupe by
+                # the advertised identifier, and hand each service to at most
+                # one UDID (a service has no UDID, so one device must never
+                # be attributed to several paired UDIDs).
+                unique: dict[str, object] = {}
                 for svc in mdns_devices:
-                    # Extract IPv4 address
+                    key = svc.properties.get("identifier") or f"{svc.host}:{svc.port}"
+                    unique.setdefault(key, svc)
+
+                candidates = [u for u in sorted(known_udids) if u not in seen_udids]
+                if len(unique) < len(candidates):
+                    logger.info(
+                        "WiFi scan: %d device(s) on network but %d paired UDIDs; "
+                        "cannot tell which is which, using first match only",
+                        len(unique), len(candidates),
+                    )
+
+                for svc, udid in zip(unique.values(), candidates):
                     ip = None
                     for addr in svc.addresses:
-                        if '.' in addr.ip and not addr.ip.startswith('127.'):
+                        if '.' in addr.ip and not addr.ip.startswith(('127.', '169.254.')):
                             ip = addr.ip
                             break
-
                     if not ip:
                         continue
 
-                    # Try each known UDID (can't determine UDID from mDNS alone)
-                    # In practice, there's usually only 1-2 paired devices
-                    for udid in known_udids:
-                        if udid in seen_udids:
-                            continue
+                    self._wifi_ips[udid] = ip
+                    if svc.port:
+                        self._wifi_ports[udid] = svc.port
 
-                        # Cache WiFi IP for connect()
-                        self._wifi_ips[udid] = ip
-
-                        # Mark as WiFi-available (will show in UI)
-                        info = DeviceInfo(
-                            udid=udid,
-                            name=svc.host.replace('.local.', '').split('.')[0],
-                            ios_version="Unknown",
-                            connection_type="WiFi",
-                            is_connected=udid in self._connections,
-                            wifi_ip=ip,
-                        )
-                        devices.append(info)
-                        seen_udids.add(udid)
-                        logger.debug("Found WiFi device: %s at %s (UDID: %s)", svc.host, ip, udid)
-                        break  # One mDNS entry per known UDID
+                    info = DeviceInfo(
+                        udid=udid,
+                        name=svc.host.replace('.local.', '').split('.')[0],
+                        ios_version="Unknown",
+                        connection_type="WiFi",
+                        is_connected=udid in self._connections,
+                        wifi_ip=ip,
+                    )
+                    devices.append(info)
+                    seen_udids.add(udid)
+                    logger.debug("Found WiFi device: %s at %s (UDID: %s)", svc.host, ip, udid)
 
             except Exception:
                 logger.debug("WiFi scan failed (normal if no WiFi devices)", exc_info=True)
@@ -350,7 +395,9 @@ class DeviceManager:
         # WiFi path: RemotePairing tunnel
         if wifi_ip and not usb_available:
             logger.info("Connecting to %s via WiFi (%s)", udid, wifi_ip)
-            conn = await self._connect_wifi_remotepairing(udid, wifi_ip)
+            conn = await self._connect_wifi_remotepairing(
+                udid, wifi_ip, self._wifi_ports.get(udid, 49152)
+            )
             async with self._lock:
                 self._connections[udid] = conn
             logger.info("Connected to %s (iOS %s) via WiFi", udid, conn.ios_version)
@@ -420,8 +467,7 @@ class DeviceManager:
                         udid, tunnel_result["address"], tunnel_result["port"])
 
             # Create RSD over the tunnel
-            rsd = RemoteServiceDiscoveryService((tunnel_result["address"], tunnel_result["port"]))
-            await rsd.connect()
+            rsd = await _connect_rsd_with_retry(tunnel_result["address"], tunnel_result["port"])
             logger.info("RSD connected for %s", udid)
 
             return _ActiveConnection(
@@ -468,8 +514,7 @@ class DeviceManager:
                         udid, tunnel_result["address"], tunnel_result["port"])
 
             # Create RSD over the tunnel
-            rsd = RemoteServiceDiscoveryService((tunnel_result["address"], tunnel_result["port"]))
-            await rsd.connect()
+            rsd = await _connect_rsd_with_retry(tunnel_result["address"], tunnel_result["port"])
             logger.info("RSD connected for %s (WiFi)", udid)
 
             # Get device info from RSD

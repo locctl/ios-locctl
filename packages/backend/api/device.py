@@ -189,6 +189,7 @@ async def connect_device(udid: str, req: ConnectRequest | None = None):
             },
         )
     except Exception as e:
+        logger.exception("connect_device failed for %s (wifi_ip=%s)", udid, wifi_ip)
         if not was_connected:
             try:
                 await app_state.stop_engine(forget_position=True)

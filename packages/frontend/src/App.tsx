@@ -489,10 +489,21 @@ const App: React.FC = () => {
 
   const handleOpenLog = useCallback(async () => {
     try {
-      // Open the folder, not the file — log can be large and copy/paste
-      // from a multi-MB Notepad window is painful. Folder lets the user
-      // attach the file directly to the Issue.
-      await api.openLogFolder()
+      // One-click: build a diagnostics report (env + versions + devices +
+      // recent backend.log) and put it on the clipboard for pasting.
+      const { text } = await api.getDiagnostics()
+      try {
+        await navigator.clipboard.writeText(text)
+      } catch {
+        // Clipboard API can be refused; fall back to a hidden textarea.
+        const ta = document.createElement('textarea')
+        ta.value = text
+        document.body.appendChild(ta)
+        ta.select()
+        document.execCommand('copy')
+        ta.remove()
+      }
+      showToast(t('status.log_copied'))
     } catch (err: any) {
       showToast(t('status.open_log_failed') + (err?.message ? `: ${err.message}` : ''))
     }
