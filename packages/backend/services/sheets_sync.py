@@ -184,7 +184,8 @@ class SheetsSyncService:
                 existing.note = cloud_bm.note
                 existing.category_id = cloud_bm.category_id
                 existing.updated_by = cloud_bm.updated_by
-                existing.updated_at = cloud_bm.updated_at
+                if cloud_bm.updated_at:
+                    existing.updated_at = cloud_bm.updated_at
                 # Adopt the cloud copy: a "local" record now has a cloud twin.
                 existing.source = "cloud"
                 updated += 1
@@ -292,7 +293,7 @@ class SheetsSyncService:
             last_used_at=now_iso,
             country=(raw.get("country") or "").strip(),
             updated_by=(raw.get("updated_by") or raw.get("added_by") or "").strip(),
-            updated_at=(raw.get("updated_at") or raw.get("added_at") or "").strip(),
+            updated_at=(raw.get("updated_at") or raw.get("added_at") or now_iso).strip(),
             source="cloud",
         )
 
